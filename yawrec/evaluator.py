@@ -1,0 +1,311 @@
+import copy
+import json
+import os
+import random
+import re
+
+import numpy as np
+import quaternion
+import torch
+import tqdm
+from depth_camera_filtering import filter_depth
+from habitat.tasks.nav.shortest_path_follower import ShortestPathFollower
+from PIL import Image
+
+from internnav.evaluator import Evaluator  # 导入时会注册官方 habitat_vln
+import internnav.habitat_extensions.vln.habitat_vln_evaluator as hve
+
+from yawrec.geometry import polyline_distance
+from yawrec.hooks import LayerTap
+
+# 官方 register 装饰器没有 return，模块里的类名是 None，只能从注册表取
+BaseEval = Evaluator.evaluators['habitat_vln']
+A = hve.action_code
+
+
+class YawLogEvaluator(BaseEval):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        s = cfg.eval_settings
+        assert self.model_args.mode == 'system2', "第一轮只支持 system2 模式"
+
+        self.seed_per_episode = s.get('seed_per_episode', True)
+        self.save_zfeat = s.get('save_zfeat', True)
+
+        n = s.get('debug_max_episodes')
+        if n:
+            self.env.episodes = self.env.episodes[: int(n)]
+            print(f"[yawrec] 调试模式：rank {self.rank} 只跑 {len(self.env.episodes)} 条", flush=True)
+
+        self.log_dir = os.path.join(self.output_path, 'yawlog')
+        self.zfeat_dir = os.path.join(self.output_path, 'zfeat')
+        os.makedirs(self.log_dir, exist_ok=True)
+        os.makedirs(self.zfeat_dir, exist_ok=True)
+
+        self.tap = LayerTap(self.model, s.get('zfeat_layers', [-15, -8, -1])) if self.save_zfeat else None
+        self.image_token_id = getattr(self.model.config, 'image_token_id', None)
+        if self.image_token_id is None:
+            self.image_token_id = self.processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+
+    # ---------------- 工具函数 ----------------
+    def _select_history(self, step_id, hist_start):
+        """hist_start=0 时与官方完全一致；>0 时只在 [hist_start, step_id-1] 内均匀采样。"""
+        if step_id == 0:
+            return []
+        lo = min(hist_start, step_id)
+        if lo > step_id - 1:
+            return []
+        return sorted(np.unique(np.linspace(lo, step_id - 1, self.num_history, dtype=np.int32)).tolist())
+
+    def _record(self, observations, step_id, action, ref_path, hist_start, s2_info):
+        st = self.env._env.sim.get_agent_state()
+        info = self.env.get_metrics()
+        pos = np.asarray(st.position, dtype=np.float64)
+        d_ref, prog, _ = polyline_distance(pos, ref_path)
+        coll = info.get('collisions') or {}
+        rec = {
+            't': int(step_id),
+            'act': int(action),
+            'pos': [round(float(v), 3) for v in pos],
+            'yaw': round(float(observations['compass'][0]), 4),
+            'dtg': round(float(info['distance_to_goal']), 3),
+            'd_ref': round(d_ref, 3),
+            'prog': round(prog, 3),
+            'coll': bool(coll.get('is_collision', False)),
+            'hs': int(hist_start),
+        }
+        if s2_info:
+            rec.update(s2_info)
+        return rec
+
+    # ---------------- 主循环（基于官方 _run_eval_system2） ----------------
+    def _run_eval_system2(self):  # noqa: C901
+        self.model.eval()
+        sucs, spls, oss, nes, ndtw = self.resume_from_output_path()
+        bar = tqdm.tqdm(total=len(self.env.episodes), desc=f"Rank {self.rank}")
+        ep_log_path = os.path.join(self.log_dir, f'episodes_rank{self.rank}.jsonl')
+
+        while self.env.is_running:
+            observations = self.env.reset()
+            if not self.env.is_running or observations is None:
+                break
+
+            episode = self.env.get_current_episode()
+            scene_id = episode.scene_id.split('/')[-2]
+            episode_id = int(episode.episode_id)
+            instruction = episode.instruction.instruction_text
+            if self.seed_per_episode:
+                random.seed(episode_id)  # 固定 conjunction 随机选择，保证后续 Oracle 对比可配对
+            ref_path = np.asarray(episode.reference_path, dtype=np.float64)
+
+            sim = self.env._env.sim
+            agent_state = sim.get_agent_state()
+            transformation_matrix = np.eye(4)
+            transformation_matrix[:3, :3] = quaternion.as_rotation_matrix(agent_state.rotation)
+            transformation_matrix[:3, 3] = agent_state.position
+            follower = ShortestPathFollower(sim, 0.25, False)
+            intrinsic_matrix = hve.get_intrinsic_matrix(
+                self.config.habitat.simulator.agents.main_agent.sim_sensors.rgb_sensor
+            )
+            initial_height = agent_state.position[1]
+
+            step_id = 0
+            rgb_list, action_seq, input_images, messages = [], [], [], []
+            llm_outputs = ""
+            goal, action, done = None, None, False
+            forward_action = 0
+            hist_start = 0          # 本周恒为 0；Oracle 实验时由触发器修改
+            steps = []
+            pending_s2 = None
+            z_t, z_lookdown, z_feats = [], [], {}
+
+            while (not done) and (step_id <= self.max_steps_per_episode):
+                rgb = observations["rgb"]
+                depth = observations["depth"]
+                x, y = observations["gps"]
+                camera_yaw = observations["compass"][0]
+                depth = filter_depth(depth.reshape(depth.shape[:2]), blur_type=None)
+                depth = depth * (self._max_depth - self._min_depth) + self._min_depth
+                depth = depth * 1000
+
+                height = sim.get_agent_state().position[1] - initial_height
+                camera_position = np.array([x, -y, self._camera_height + height])
+                tf_camera_to_episodic = (
+                    hve.xyz_yaw_pitch_to_tf_matrix(camera_position, camera_yaw, np.deg2rad(30))
+                    @ hve.get_axis_align_matrix()
+                )
+
+                image = Image.fromarray(rgb).convert('RGB')
+                if action == A.LOOKDOWN:
+                    look_down_image = image
+                else:
+                    rgb_list.append(image.resize((self.model_args.resize_w, self.model_args.resize_h)))
+
+                # ---------- S2 推理 ----------
+                if len(action_seq) == 0 and goal is None:
+                    if action == A.LOOKDOWN:
+                        sources = [{"from": "human", "value": ""}, {"from": "gpt", "value": ""}]
+                        input_images += [look_down_image]
+                        messages.append({'role': 'assistant', 'content': [{'type': 'text', 'text': llm_outputs}]})
+                        input_img_id = -1
+                        history_id = None  # 低头续轮
+                    else:
+                        sources = copy.deepcopy(self.conversation)
+                        sources[0]["value"] = sources[0]["value"].replace('<instruction>.', instruction[:-1])
+                        history_id = self._select_history(step_id, hist_start)
+                        if history_id:
+                            placeholder = (hve.DEFAULT_IMAGE_TOKEN + '\n') * len(history_id)
+                            sources[0]["value"] += f' These are your historical observations: {placeholder}.'
+                        input_images = [rgb_list[i] for i in history_id] + rgb_list[-1:]
+                        input_img_id = 0
+
+                    prompt = random.choice(self.conjunctions) + hve.DEFAULT_IMAGE_TOKEN
+                    sources[0]["value"] += f" {prompt}."
+                    parts = hve.split_and_clean(copy.deepcopy(sources[0]["value"]))
+                    content = []
+                    for part in parts:
+                        if part == "<image>":
+                            content.append({"type": "image", "image": input_images[input_img_id]})
+                            input_img_id += 1
+                        else:
+                            content.append({"type": "text", "text": part})
+                    messages.append({'role': 'user', 'content': content})
+
+                    text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                    inputs = self.processor(text=[text], images=input_images, return_tensors="pt").to(self.model.device)
+
+                    if self.tap is not None:
+                        self.tap.arm(inputs.input_ids[0] == self.image_token_id)
+                    with torch.no_grad():
+                        gen_out = self.model.generate(
+                            **inputs, max_new_tokens=128, do_sample=False, use_cache=True,
+                            past_key_values=None, return_dict_in_generate=True,
+                            output_scores=True,
+                        )
+                    output_ids = gen_out.sequences
+                    ents = [
+                        float(-(p * torch.log(p.clamp_min(1e-12))).sum().item())
+                        for sc in gen_out.scores
+                        for p in (torch.softmax(sc[0].float(), dim=-1),)
+                    ]
+                    ent0 = ents[0] if ents else 0.0
+                    ent_m = float(np.mean(ents)) if ents else 0.0
+                    if self.tap is not None:
+                        feats = self.tap.collect()
+                        z_t.append(step_id)
+                        z_lookdown.append(history_id is None)
+                        for k, v in feats.items():
+                            z_feats.setdefault(k, []).append(v)
+
+                    llm_outputs = self.processor.tokenizer.decode(
+                        output_ids[0][inputs.input_ids.shape[1]:], skip_special_tokens=True
+                    )
+                    pending_s2 = {
+                        's2': True, 'out': llm_outputs, 'hist': history_id,
+                        'ent0': round(ent0, 4), 'ent_m': round(ent_m, 4),
+                    }
+
+                    if bool(re.search(r'\d', llm_outputs)):  # 像素目标
+                        forward_action = 0
+                        coord = [int(c) for c in re.findall(r'\d+', llm_outputs)]
+                        pixel_goal = [int(coord[1]), int(coord[0])]
+                        self.env.step(A.LOOKUP)
+                        self.env.step(A.LOOKUP)
+                        goal = hve.pixel_to_gps(pixel_goal, depth / 1000, intrinsic_matrix, tf_camera_to_episodic)
+                        goal = (transformation_matrix @ np.array([-goal[1], 0, -goal[0], 1]))[:3]
+                        if not sim.pathfinder.is_navigable(np.array(goal)):
+                            goal = np.array(sim.pathfinder.snap_point(np.array(goal)))
+                        pending_s2['pix'] = pixel_goal
+                        pending_s2['goal3d'] = [round(float(v), 3) for v in goal]
+
+                        action = follower.get_next_action(goal)
+                        if action == A.STOP:
+                            goal = None
+                            action = A.LEFT  # 官方：防死锁
+                            steps.append(self._record(observations, step_id, action, ref_path, hist_start, pending_s2))
+                            pending_s2 = None
+                            observations, _, done, _ = self.env.step(action)
+                            step_id += 1
+                            messages = []
+                            continue
+                    else:
+                        action_seq = self.parse_actions(llm_outputs)
+
+                # ---------- 执行动作 ----------
+                if len(action_seq) != 0:
+                    action = action_seq.pop(0)
+                elif goal is not None:
+                    action = follower.get_next_action(goal)
+                    action = action.detach().cpu().numpy()[0] if isinstance(action, torch.Tensor) else action
+                    action = action[0] if hasattr(action, "__len__") else action
+                    forward_action += 1
+                    if forward_action > hve.MAX_STEPS or action == A.STOP:
+                        goal = None
+                        messages = []
+                        step_id += 1
+                        forward_action = 0
+                        continue
+                else:
+                    action = 0
+
+                steps.append(self._record(observations, step_id, action, ref_path, hist_start, pending_s2))
+                pending_s2 = None
+
+                if action == A.LOOKDOWN:
+                    self.env.step(action)
+                    observations, _, done, _ = self.env.step(action)
+                else:
+                    observations, _, done, _ = self.env.step(action)
+                    step_id += 1
+                    messages = []
+
+            # ---------- episode 结束 ----------
+            bar.update(1)
+            metrics = self.env.get_metrics()
+            sucs.append(metrics['success'])
+            spls.append(metrics['spl'])
+            oss.append(metrics['oracle_success'])
+            nes.append(metrics['distance_to_goal'])
+            if 'ndtw' in metrics:
+                ndtw.append(metrics['ndtw'])
+            print(f"[yawrec] {scene_id}_{episode_id:04d} SR={metrics['success']} SPL={metrics['spl']:.3f} "
+                  f"NE={metrics['distance_to_goal']:.2f} steps={step_id}", flush=True)
+
+            result = {
+                "scene_id": scene_id, "episode_id": episode_id,
+                "success": metrics["success"], "spl": metrics["spl"],
+                "os": metrics['oracle_success'], "ne": metrics["distance_to_goal"],
+                "steps": step_id, "episode_instruction": instruction,
+            }
+            if 'ndtw' in metrics:
+                result['ndtw'] = metrics['ndtw']
+            with open(os.path.join(self.output_path, 'progress.json'), 'a') as f:
+                f.write(json.dumps(result) + "\n")
+
+            ep_log = dict(result)
+            ep_log.update({
+                'ref_path': ref_path.round(3).tolist(),
+                'goal': [round(float(v), 3) for v in episode.goals[0].position],
+                'steps_log': steps,
+            })
+            with open(ep_log_path, 'a') as f:
+                f.write(json.dumps(ep_log) + "\n")
+
+            if self.tap is not None and z_t:
+                arrays = {'t': np.array(z_t, dtype=np.int32), 'lookdown': np.array(z_lookdown, dtype=bool)}
+                for k, vs in z_feats.items():
+                    arrays[k] = np.stack(vs).astype(np.float16)
+                np.savez_compressed(os.path.join(self.zfeat_dir, f'{scene_id}_{episode_id:04d}.npz'), **arrays)
+
+        self.env.close()
+        return (
+            torch.tensor(sucs).to(self.device),
+            torch.tensor(spls).to(self.device),
+            torch.tensor(oss).to(self.device),
+            torch.tensor(nes).to(self.device),
+            torch.tensor(ndtw).to(self.device) if ndtw else None,
+        )
+
+
+# 手动注册（不用官方装饰器，避免类名变 None）
+Evaluator.evaluators['habitat_vln_yawlog'] = YawLogEvaluator
