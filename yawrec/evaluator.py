@@ -32,6 +32,23 @@ class YawLogEvaluator(BaseEval):
         self.seed_per_episode = s.get('seed_per_episode', True)
         self.save_zfeat = s.get('save_zfeat', True)
 
+        self.oracle_mode = s.get('oracle_mode', 'none')          # 'none' | 'reset' | 'random_reset'
+        self.oracle_d = float(s.get('oracle_d', 2.0))
+        self.oracle_n = int(s.get('oracle_n', 3))
+        self.oracle_keep_k = int(s.get('oracle_keep_k', 0))      # 0=全清, >0=保留最近k帧
+        self.oracle_max_triggers = int(s.get('oracle_max_triggers', 1))
+        self.oracle_cooldown = int(s.get('oracle_cooldown', 15))
+        self.oracle_interrupt = bool(s.get('oracle_interrupt', True))
+
+        filt = s.get('episode_filter_file')
+        if filt:
+            allowed = {(x[0], int(x[1])) for x in json.load(open(filt))}
+            self.env.episodes = [
+                ep for ep in self.env.episodes
+                if (ep.scene_id.split('/')[-2], int(ep.episode_id)) in allowed
+            ]
+            print(f"[yawrec] 过滤名单后 rank {self.rank} 跑 {len(self.env.episodes)} 条", flush=True)
+
         n = s.get('debug_max_episodes')
         if n:
             self.env.episodes = self.env.episodes[: int(n)]
@@ -115,6 +132,11 @@ class YawLogEvaluator(BaseEval):
             goal, action, done = None, None, False
             forward_action = 0
             hist_start = 0          # 本周恒为 0；Oracle 实验时由触发器修改
+            dev_run = 0
+            triggers_used = 0
+            last_trigger_t = -10**9
+            rand_trigger_t = random.Random(episode_id + 100003).randint(20, 60)
+            pending_interv = False
             steps = []
             pending_s2 = None
             z_t, z_lookdown, z_feats = [], [], {}
@@ -140,6 +162,31 @@ class YawLogEvaluator(BaseEval):
                     look_down_image = image
                 else:
                     rgb_list.append(image.resize((self.model_args.resize_w, self.model_args.resize_h)))
+
+                # ---------- Oracle 记忆介入 ----------
+                if self.oracle_mode != 'none' and action != A.LOOKDOWN:
+                    cur_pos = np.asarray(sim.get_agent_state().position, dtype=np.float64)
+                    cur_dref, _, _ = polyline_distance(cur_pos, ref_path)
+                    dev_run = (dev_run + 1) if cur_dref > self.oracle_d else 0
+                    can_trig = (
+                        triggers_used < self.oracle_max_triggers
+                        and (step_id - last_trigger_t) >= self.oracle_cooldown
+                    )
+                    fire = (
+                        (self.oracle_mode == 'reset' and can_trig and dev_run >= self.oracle_n)
+                        or (self.oracle_mode == 'random_reset' and can_trig and step_id >= rand_trigger_t)
+                    )
+                    if fire:
+                        hist_start = max(0, step_id - self.oracle_keep_k)
+                        if self.oracle_interrupt:
+                            action_seq = []
+                            goal = None
+                            messages = []
+                            forward_action = 0
+                        triggers_used += 1
+                        last_trigger_t = step_id
+                        dev_run = 0
+                        pending_interv = True
 
                 # ---------- S2 推理 ----------
                 if len(action_seq) == 0 and goal is None:
@@ -204,6 +251,9 @@ class YawLogEvaluator(BaseEval):
                         's2': True, 'out': llm_outputs, 'hist': history_id,
                         'ent0': round(ent0, 4), 'ent_m': round(ent_m, 4),
                     }
+                    if pending_interv:
+                        pending_s2['interv'] = True
+                        pending_interv = False
 
                     if bool(re.search(r'\d', llm_outputs)):  # 像素目标
                         forward_action = 0
