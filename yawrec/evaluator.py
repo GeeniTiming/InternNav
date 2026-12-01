@@ -73,7 +73,10 @@ class YawLogEvaluator(BaseEval):
             self.dtraj_spec = ck['spec']
             self.dtraj_mu = torch.as_tensor(ck['mu'], dtype=torch.float32, device=self.device)
             self.dtraj_sd = torch.as_tensor(ck['sd'], dtype=torch.float32, device=self.device)
-            self.dtraj_alpha = float(ck.get('alpha_ema', 0.5))
+            self.dtraj_alpha = float(s.get('dtraj_alpha', ck.get('alpha_ema', 0.5)))
+            self.dtraj_time_norm = s.get('dtraj_time_norm')  # None 或 (a, b, sd)
+            self.dtraj_min_t = int(s.get('dtraj_min_t', 0))
+            self.dtraj_max_t = int(s.get('dtraj_max_t', 9999))
             self.dtraj_tau = float(s.get('dtraj_tau', 0.803))
             self.dtraj_consec = int(s.get('dtraj_consec', 2))
             self.dtraj_max_triggers = int(s.get('dtraj_max_triggers', 1))
@@ -116,7 +119,7 @@ class YawLogEvaluator(BaseEval):
         return rec
 
     @torch.no_grad()
-    def _score_dtraj(self, feats, prev_feats):
+    def _score_dtraj(self, feats, prev_feats, step_id):
         v_last = feats['L20_last'].astype(np.float32)
         v_img = feats['L20_img'].astype(np.float32)
         v_txt = feats['L20_txt'].astype(np.float32)
@@ -132,8 +135,13 @@ class YawLogEvaluator(BaseEval):
             raise ValueError(f"Unsupported dtraj_spec: {self.dtraj_spec}")
         x = torch.as_tensor(vec, dtype=torch.float32, device=self.device).unsqueeze(0)
         x = (x - self.dtraj_mu) / self.dtraj_sd
-        p = float(torch.sigmoid(self.dtraj_net(x)).item())
-        return p, (v_last, v_txt)
+        logit = float(self.dtraj_net(x).item())
+        if self.dtraj_time_norm is not None:
+            a, b, sd = self.dtraj_time_norm
+            sc = (logit - (a + b * float(np.log1p(step_id)))) / sd
+        else:
+            sc = float(torch.sigmoid(torch.tensor(logit)).item())
+        return sc, (v_last, v_txt)
 
     # ---------------- 主循环（基于官方 _run_eval_system2） ----------------
     def _run_eval_system2(self):  # noqa: C901
@@ -291,12 +299,15 @@ class YawLogEvaluator(BaseEval):
 
                         # ---------- 在线 D_traj 偏航早检 + RESET 重前向 ----------
                         if self.dtraj_net is not None and action != A.LOOKDOWN:
-                            dtraj_p, dtraj_prev = self._score_dtraj(feats, dtraj_prev)
+                            dtraj_p, dtraj_prev = self._score_dtraj(feats, dtraj_prev, step_id)
                             dtraj_mbar = dtraj_p if dtraj_mbar is None else (
                                 self.dtraj_alpha * dtraj_p + (1.0 - self.dtraj_alpha) * dtraj_mbar
                             )
                             dtraj_m = dtraj_mbar
-                            dtraj_run = (dtraj_run + 1) if dtraj_mbar > self.dtraj_tau else 0
+                            if self.dtraj_min_t <= step_id <= self.dtraj_max_t and dtraj_mbar > self.dtraj_tau:
+                                dtraj_run += 1
+                            else:
+                                dtraj_run = 0
                             can_trig = (
                                 triggers_used < self.dtraj_max_triggers
                                 and (step_id - last_trigger_t) >= self.dtraj_cooldown
