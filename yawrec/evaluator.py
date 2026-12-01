@@ -17,6 +17,7 @@ import internnav.habitat_extensions.vln.habitat_vln_evaluator as hve
 
 from yawrec.geometry import polyline_distance
 from yawrec.hooks import LayerTap
+from yawrec.train_dtraj import DTrajNet
 
 # 官方 register 装饰器没有 return，模块里的类名是 None，只能从注册表取
 BaseEval = Evaluator.evaluators['habitat_vln']
@@ -60,6 +61,25 @@ class YawLogEvaluator(BaseEval):
         os.makedirs(self.zfeat_dir, exist_ok=True)
 
         self.tap = LayerTap(self.model, s.get('zfeat_layers', [-15, -8, -1])) if self.save_zfeat else None
+        self.dtraj_net = None
+        dtraj_ckpt = s.get('dtraj_ckpt')
+        if dtraj_ckpt:
+            if self.tap is None:
+                self.tap = LayerTap(self.model, [-8])
+            ck = torch.load(dtraj_ckpt, map_location='cpu', weights_only=False)
+            self.dtraj_net = DTrajNet(ck['in_dim'], hidden=ck['hidden']).to(self.device)
+            self.dtraj_net.load_state_dict(ck['state_dict'])
+            self.dtraj_net.eval()
+            self.dtraj_spec = ck['spec']
+            self.dtraj_mu = torch.as_tensor(ck['mu'], dtype=torch.float32, device=self.device)
+            self.dtraj_sd = torch.as_tensor(ck['sd'], dtype=torch.float32, device=self.device)
+            self.dtraj_alpha = float(ck.get('alpha_ema', 0.5))
+            self.dtraj_tau = float(s.get('dtraj_tau', 0.803))
+            self.dtraj_consec = int(s.get('dtraj_consec', 2))
+            self.dtraj_max_triggers = int(s.get('dtraj_max_triggers', 1))
+            self.dtraj_cooldown = int(s.get('dtraj_cooldown', 15))
+            print(f"[yawrec] 挂载在线 D_traj: {dtraj_ckpt} | spec={self.dtraj_spec} | "
+                  f"tau={self.dtraj_tau} W={self.dtraj_consec}", flush=True)
         self.image_token_id = getattr(self.model.config, 'image_token_id', None)
         if self.image_token_id is None:
             self.image_token_id = self.processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
@@ -94,6 +114,26 @@ class YawLogEvaluator(BaseEval):
         if s2_info:
             rec.update(s2_info)
         return rec
+
+    @torch.no_grad()
+    def _score_dtraj(self, feats, prev_feats):
+        v_last = feats['L20_last'].astype(np.float32)
+        v_img = feats['L20_img'].astype(np.float32)
+        v_txt = feats['L20_txt'].astype(np.float32)
+        if self.dtraj_spec == 'L20_img':
+            vec = v_img
+        elif self.dtraj_spec == 'L20_all':
+            vec = np.concatenate([v_last, v_img, v_txt])
+        elif self.dtraj_spec == 'L20_all+dz':
+            dz_last = np.zeros_like(v_last) if prev_feats is None else (v_last - prev_feats[0])
+            dz_txt = np.zeros_like(v_txt) if prev_feats is None else (v_txt - prev_feats[1])
+            vec = np.concatenate([v_last, v_img, v_txt, dz_last, dz_txt])
+        else:
+            raise ValueError(f"Unsupported dtraj_spec: {self.dtraj_spec}")
+        x = torch.as_tensor(vec, dtype=torch.float32, device=self.device).unsqueeze(0)
+        x = (x - self.dtraj_mu) / self.dtraj_sd
+        p = float(torch.sigmoid(self.dtraj_net(x)).item())
+        return p, (v_last, v_txt)
 
     # ---------------- 主循环（基于官方 _run_eval_system2） ----------------
     def _run_eval_system2(self):  # noqa: C901
@@ -137,6 +177,9 @@ class YawLogEvaluator(BaseEval):
             last_trigger_t = -10**9
             rand_trigger_t = random.Random(episode_id + 100003).randint(20, 60)
             pending_interv = False
+            dtraj_prev = None
+            dtraj_mbar = None
+            dtraj_run = 0
             steps = []
             pending_s2 = None
             z_t, z_lookdown, z_feats = [], [], {}
@@ -237,12 +280,63 @@ class YawLogEvaluator(BaseEval):
                     ]
                     ent0 = ents[0] if ents else 0.0
                     ent_m = float(np.mean(ents)) if ents else 0.0
+                    dtraj_p, dtraj_m = None, None
                     if self.tap is not None:
                         feats = self.tap.collect()
-                        z_t.append(step_id)
-                        z_lookdown.append(history_id is None)
-                        for k, v in feats.items():
-                            z_feats.setdefault(k, []).append(v)
+                        if self.save_zfeat:
+                            z_t.append(step_id)
+                            z_lookdown.append(history_id is None)
+                            for k, v in feats.items():
+                                z_feats.setdefault(k, []).append(v)
+
+                        # ---------- 在线 D_traj 偏航早检 + RESET 重前向 ----------
+                        if self.dtraj_net is not None and action != A.LOOKDOWN:
+                            dtraj_p, dtraj_prev = self._score_dtraj(feats, dtraj_prev)
+                            dtraj_mbar = dtraj_p if dtraj_mbar is None else (
+                                self.dtraj_alpha * dtraj_p + (1.0 - self.dtraj_alpha) * dtraj_mbar
+                            )
+                            dtraj_m = dtraj_mbar
+                            dtraj_run = (dtraj_run + 1) if dtraj_mbar > self.dtraj_tau else 0
+                            can_trig = (
+                                triggers_used < self.dtraj_max_triggers
+                                and (step_id - last_trigger_t) >= self.dtraj_cooldown
+                            )
+                            if can_trig and dtraj_run >= self.dtraj_consec:
+                                # 作废旧候选 c_t，清空历史 (k=0)，重新前向生成 c_t'
+                                hist_start = step_id
+                                triggers_used += 1
+                                last_trigger_t = step_id
+                                dtraj_run = 0
+                                dtraj_mbar = None
+                                dtraj_prev = None
+                                pending_interv = True
+                                history_id = []
+                                input_images = rgb_list[-1:]
+                                sources2 = copy.deepcopy(self.conversation)
+                                sources2[0]["value"] = (
+                                    sources2[0]["value"].replace('<instruction>.', instruction[:-1]) + f" {prompt}."
+                                )
+                                parts2 = hve.split_and_clean(sources2[0]["value"])
+                                content2 = [
+                                    {"type": "image", "image": input_images[0]} if p == "<image>" else {"type": "text", "text": p}
+                                    for p in parts2
+                                ]
+                                messages = [{'role': 'user', 'content': content2}]
+                                text2 = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                                inputs = self.processor(text=[text2], images=input_images, return_tensors="pt").to(self.model.device)
+                                with torch.no_grad():
+                                    gen_out = self.model.generate(
+                                        **inputs, max_new_tokens=128, do_sample=False, use_cache=True,
+                                        past_key_values=None, return_dict_in_generate=True, output_scores=True,
+                                    )
+                                output_ids = gen_out.sequences
+                                ents = [
+                                    float(-(p * torch.log(p.clamp_min(1e-12))).sum().item())
+                                    for sc in gen_out.scores
+                                    for p in (torch.softmax(sc[0].float(), dim=-1),)
+                                ]
+                                ent0 = ents[0] if ents else 0.0
+                                ent_m = float(np.mean(ents)) if ents else 0.0
 
                     llm_outputs = self.processor.tokenizer.decode(
                         output_ids[0][inputs.input_ids.shape[1]:], skip_special_tokens=True
@@ -251,6 +345,9 @@ class YawLogEvaluator(BaseEval):
                         's2': True, 'out': llm_outputs, 'hist': history_id,
                         'ent0': round(ent0, 4), 'ent_m': round(ent_m, 4),
                     }
+                    if dtraj_p is not None:
+                        pending_s2['dp'] = round(dtraj_p, 4)
+                        pending_s2['dm'] = round(dtraj_m, 4)
                     if pending_interv:
                         pending_s2['interv'] = True
                         pending_interv = False
