@@ -20,6 +20,11 @@ PRESETS = {
         dtraj_time_norm=(-6.119, 1.148, 1.258), dtraj_min_t=12, dtraj_max_t=60,
         episode_filter_file='yawrec/online_znorm_cand27.json',
     ),
+    'znorm_t20': dict(
+        dtraj_tau=2.0, dtraj_consec=1, dtraj_max_triggers=1, dtraj_alpha=0.6,
+        dtraj_time_norm=(-6.119, 1.148, 1.258), dtraj_min_t=12, dtraj_max_t=999,
+        episode_filter_file='yawrec/online_znorm_cand18.json',
+    ),
 }
 assert EXP in PRESETS, f"Unknown YAW_EXP={EXP}"
 OUT = f'./logs/yawrec/smoke_online_{EXP}' if DEBUG_N else f'./logs/yawrec/online_dtraj_{EXP}'
