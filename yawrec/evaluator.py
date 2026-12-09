@@ -14,6 +14,7 @@ from PIL import Image
 
 from internnav.evaluator import Evaluator  # 导入时会注册官方 habitat_vln
 import internnav.habitat_extensions.vln.habitat_vln_evaluator as hve
+import habitat_sim
 
 from yawrec.geometry import polyline_distance
 from yawrec.hooks import LayerTap
@@ -31,6 +32,7 @@ class YawLogEvaluator(BaseEval):
         assert self.model_args.mode == 'system2', "第一轮只支持 system2 模式"
 
         self.seed_per_episode = s.get('seed_per_episode', True)
+        self.perturb_mode = s.get('perturb_mode', 'none')
         self.save_zfeat = s.get('save_zfeat', True)
 
         self.oracle_mode = s.get('oracle_mode', 'none')          # 'none' | 'reset' | 'random_reset'
@@ -96,6 +98,44 @@ class YawLogEvaluator(BaseEval):
         if lo > step_id - 1:
             return []
         return sorted(np.unique(np.linspace(lo, step_id - 1, self.num_history, dtype=np.int32)).tolist())
+
+    def _sample_decoy_goal(self, sim, cur_pos, ref_path, goal_pos, target_dref, rng_p):
+        """在当前楼层 NavMesh 上找一个真正可走通、且不抄近道靠近真终点的错房间/岔路诱饵点。"""
+        pf = sim.pathfinder
+        sp = habitat_sim.ShortestPath()
+        sp.requested_start = np.asarray(cur_pos, dtype=np.float32)
+        sp.requested_end = np.asarray(goal_pos, dtype=np.float32)
+        d_cur_goal = float(sp.geodesic_distance) if pf.find_path(sp) else 999.0
+
+        has_near = hasattr(pf, 'get_random_navigable_point_near')
+        for td in (target_dref, max(1.6, target_dref - 0.8)):
+            best_q, best_sc = None, -1e9
+            for _ in range(120):
+                q = pf.get_random_navigable_point_near(cur_pos, 6.5) if has_near else pf.get_random_navigable_point()
+                q = np.asarray(q, dtype=np.float64)
+                if not np.isfinite(q).all() or abs(q[1] - cur_pos[1]) > 1.0:
+                    continue
+                d_ref_q, _, _ = polyline_distance(q, ref_path)
+                if d_ref_q < td:
+                    continue
+                sp.requested_start = np.asarray(cur_pos, dtype=np.float32)
+                sp.requested_end = q.astype(np.float32)
+                if not pf.find_path(sp) or not np.isfinite(sp.geodesic_distance):
+                    continue
+                d_walk = float(sp.geodesic_distance)
+                if d_walk < 2.0 or d_walk > 7.0:
+                    continue
+                sp.requested_start = q.astype(np.float32)
+                sp.requested_end = np.asarray(goal_pos, dtype=np.float32)
+                d_q_goal = float(sp.geodesic_distance) if pf.find_path(sp) else d_cur_goal
+                if d_q_goal < d_cur_goal - 0.5:
+                    continue
+                sc = -abs(d_ref_q - (td + 0.6)) - 0.25 * abs(d_walk - 3.8) + rng_p.uniform(-0.3, 0.3)
+                if sc > best_sc:
+                    best_sc, best_q = sc, q
+            if best_q is not None:
+                return best_q
+        return None
 
     def _record(self, observations, step_id, action, ref_path, hist_start, s2_info):
         st = self.env._env.sim.get_agent_state()
@@ -191,6 +231,23 @@ class YawLogEvaluator(BaseEval):
             steps = []
             pending_s2 = None
             z_t, z_lookdown, z_feats = [], [], {}
+            pert_done = False
+            pert_decoy_goal = None
+            pert_t0, pert_t1, pert_pat = -1, -1, 'none'
+            pert_steps_taken = 0
+            pert_max_steps = 28
+            pert_stop_dref = 2.6
+            pert_trigger_t = 99999
+            rng_p = None
+            if self.perturb_mode == 'early_branch':
+                rng_p = random.Random(episode_id + 99991)
+                pert_trigger_t = rng_p.randint(8, 28)
+                if rng_p.random() < 0.75:
+                    pert_pat = 'nav_decoy_far'
+                    pert_stop_dref = rng_p.uniform(2.4, 3.6)
+                else:
+                    pert_pat = 'nav_decoy_mild'
+                    pert_stop_dref = rng_p.uniform(1.5, 2.2)
 
             while (not done) and (step_id <= self.max_steps_per_episode):
                 rgb = observations["rgb"]
@@ -238,6 +295,50 @@ class YawLogEvaluator(BaseEval):
                         last_trigger_t = step_id
                         dev_run = 0
                         pending_interv = True
+
+                # ---------- NavMesh 引导受控岔路扰动（仅训练集采集，默认关闭）----------
+                if (
+                    self.perturb_mode == 'early_branch'
+                    and (not pert_done)
+                    and pert_decoy_goal is None
+                    and action != A.LOOKDOWN
+                    and step_id >= pert_trigger_t
+                ):
+                    cur_pos = np.asarray(sim.get_agent_state().position, dtype=np.float64)
+                    cur_dref, _, _ = polyline_distance(cur_pos, ref_path)
+                    if cur_dref <= 1.5:
+                        goal_pos = np.asarray(episode.goals[0].position, dtype=np.float64)
+                        decoy = self._sample_decoy_goal(sim, cur_pos, ref_path, goal_pos, pert_stop_dref, rng_p)
+                        pert_done = True
+                        if decoy is not None:
+                            pert_decoy_goal = decoy
+                            pert_t0 = step_id
+                            action_seq = []
+                            goal = None
+                            forward_action = 0
+                            messages = []
+                            pending_s2 = None
+
+                if pert_decoy_goal is not None:
+                    cur_pos = np.asarray(sim.get_agent_state().position, dtype=np.float64)
+                    cur_dref, _, _ = polyline_distance(cur_pos, ref_path)
+                    p_act = follower.get_next_action(pert_decoy_goal)
+                    if isinstance(p_act, torch.Tensor):
+                        p_act = p_act.detach().cpu().numpy()[0]
+                    if hasattr(p_act, '__len__'):
+                        p_act = p_act[0]
+                    p_act = int(p_act)
+                    if p_act == A.STOP or pert_steps_taken >= pert_max_steps or (pert_steps_taken >= 4 and cur_dref >= pert_stop_dref):
+                        pert_decoy_goal = None  # 到达目标偏离深度，不发 STOP，立刻交还给下方 S2 推理
+                    else:
+                        action = p_act
+                        pert_t1 = step_id
+                        pert_steps_taken += 1
+                        steps.append(self._record(observations, step_id, action, ref_path, hist_start, {'pert': True}))
+                        observations, _, done, _ = self.env.step(action)
+                        step_id += 1
+                        messages = []
+                        continue
 
                 # ---------- S2 推理 ----------
                 if len(action_seq) == 0 and goal is None:
@@ -445,6 +546,7 @@ class YawLogEvaluator(BaseEval):
                 'ref_path': ref_path.round(3).tolist(),
                 'goal': [round(float(v), 3) for v in episode.goals[0].position],
                 'steps_log': steps,
+                'pert_t0': int(pert_t0), 'pert_t1': int(pert_t1), 'pert_pat': pert_pat,
             })
             with open(ep_log_path, 'a') as f:
                 f.write(json.dumps(ep_log) + "\n")
